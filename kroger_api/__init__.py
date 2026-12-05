@@ -4,6 +4,7 @@ from . import auth
 from . import utils
 from . import validation
 from .client import KrogerClient
+from .rate_limit import RateLimitTracker
 from .errors import (
     KrogerAPIError,
     ConfigurationError,
@@ -22,7 +23,7 @@ from .errors import (
 )
 
 __all__ = [
-    'KrogerAPI', 'auth', 'utils', 'validation', 'KrogerClient',
+    'KrogerAPI', 'auth', 'utils', 'validation', 'KrogerClient', 'RateLimitTracker',
     'KrogerAPIError', 'ConfigurationError', 'InvalidParameterError', 'NotAuthenticatedError',
     'APIConnectionError', 'APITimeoutError', 'APIStatusError', 'BadRequestError',
     'AuthenticationError', 'PermissionDeniedError', 'NotFoundError', 'RateLimitError',
