@@ -26,6 +26,7 @@ from kroger_api.errors import (
     error_from_response,
 )
 
+from kroger_api.rate_limit import RateLimitTracker, parse_retry_after
 from kroger_api.token_storage import USER_TOKEN_FILE, get_token_file_path, load_token, save_token, token_file_lock
 from kroger_api.utils.env import load_env_file
 
@@ -68,7 +69,8 @@ class KrogerClient:
     BASE_URL = "https://api.kroger.com"
      
     def __init__(self, client_id: str = None, client_secret: str = None, redirect_uri: str = None,
-                 timeout: Optional[float] = DEFAULT_TIMEOUT):
+                 timeout: Optional[float] = DEFAULT_TIMEOUT, max_retries: int = 0,
+                 backoff_factor: float = 1.0):
         """
         Initialize the Kroger API client
         
@@ -78,6 +80,10 @@ class KrogerClient:
             redirect_uri: The redirect URI registered with your Kroger API application
             timeout: Seconds to wait for each API response before raising
                 APITimeoutError (None waits indefinitely)
+            max_retries: Maximum number of retries on HTTP 429 rate-limit responses
+                (default 0, meaning no automatic retry)
+            backoff_factor: Base delay in seconds for exponential backoff when
+                Retry-After is absent
 
         Raises:
             ConfigurationError: If the client ID or secret is missing
@@ -88,6 +94,9 @@ class KrogerClient:
         self.client_secret = client_secret or os.getenv("KROGER_CLIENT_SECRET")
         self.redirect_uri = redirect_uri or os.getenv("KROGER_REDIRECT_URI")
         self.timeout = timeout
+        self.max_retries = max(0, max_retries)
+        self.backoff_factor = max(0.0, backoff_factor)
+        self.rate_limiter = RateLimitTracker()
         
         missing = [name for name, value in (("KROGER_CLIENT_ID", self.client_id),
                                             ("KROGER_CLIENT_SECRET", self.client_secret)) if not value]
@@ -105,6 +114,10 @@ class KrogerClient:
         # for an app token.
         self._client_credentials_scope = None
         self._client_credentials_access_token = None
+
+    def get_rate_limit_usage(self, category: Optional[str] = None) -> Dict[str, Any]:
+        """Return tracked daily rate-limit usage for a category or all categories."""
+        return self.rate_limiter.get_usage(category)
     
     def get_authorization_url(self, scope: str, state: Optional[str] = None, banner: Optional[str] = None, code_challenge: Optional[str] = None, code_challenge_method: Optional[str] = None) -> str:
         """
@@ -437,6 +450,11 @@ class KrogerClient:
         }
         
         response = self._send('POST', url, headers=auth_header, data=data)
+        self.rate_limiter.record_request(
+            "/v1/connect/oauth2/token",
+            status_code=response.status_code,
+            retry_after=parse_retry_after(response.headers.get("Retry-After")),
+        )
         if not response.ok:
             raise error_from_response(response)
         
@@ -631,19 +649,40 @@ class KrogerClient:
             # Use json parameter to automatically set Content-Type
             return token_info, self._send(method, url, params=params, json=data, headers=request_headers)
         
-        sent_token, response = send()
-            
-        note = None
-        if response.status_code == 401:
-            recovered, note = self._recover_from_unauthorized(sent_token or {})
-            if recovered:
-                _, response = send()
-                if response.status_code == 401:
-                    note = "The request was retried once with a new token and was rejected again."
-            
-        if not response.ok:
-            raise error_from_response(response, note=note)
-        if not read_body:
-            return None
-                
-        return self._parse_json(response)
+        for attempt in range(self.max_retries + 1):
+            sent_token, response = send()
+            retry_after = parse_retry_after(response.headers.get("Retry-After"))
+            self.rate_limiter.record_request(
+                endpoint,
+                status_code=response.status_code,
+                retry_after=retry_after,
+            )
+
+            note = None
+            if response.status_code == 401:
+                recovered, note = self._recover_from_unauthorized(sent_token or {})
+                if recovered:
+                    _, response = send()
+                    retry_after = parse_retry_after(response.headers.get("Retry-After"))
+                    self.rate_limiter.record_request(
+                        endpoint,
+                        status_code=response.status_code,
+                        retry_after=retry_after,
+                    )
+                    if response.status_code == 401:
+                        note = "The request was retried once with a new token and was rejected again."
+
+            if response.status_code == 429 and attempt < self.max_retries:
+                delay = retry_after if retry_after is not None else self.backoff_factor * (2 ** attempt)
+                if delay > 0:
+                    time.sleep(delay)
+                continue
+
+            if not response.ok:
+                raise error_from_response(response, note=note)
+            if not read_body:
+                return None
+
+            return self._parse_json(response)
+
+        raise RuntimeError("Unexpected retry loop exit")  # pragma: no cover
